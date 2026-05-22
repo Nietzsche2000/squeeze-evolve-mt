@@ -7,8 +7,9 @@
 #   python scripts/prepare_wmt25.py  # writes data/wmt25/test.parquet
 #
 # Overrides:
-#   INPUT=data/wmt25/smoke.parquet  bash benchmarks/wmt25/run.sh
-#   OUTPUT=results/wmt25/smoke.json bash benchmarks/wmt25/run.sh
+#   CONFIG=benchmarks/wmt25/configs/baseline.py  bash benchmarks/wmt25/run.sh
+#   INPUT=data/wmt25/smoke.parquet               bash benchmarks/wmt25/run.sh
+#   OUTPUT=results/wmt25/smoke.json              bash benchmarks/wmt25/run.sh
 #   Extra args forwarded to squeeze-evolve-client:
 #     bash benchmarks/wmt25/run.sh --n-problems 1
 
@@ -27,8 +28,14 @@ if [[ -z "${OPENAI_API_KEY:-}" ]]; then
   exit 1
 fi
 
+CONFIG="${CONFIG:-benchmarks/wmt25/configs/example.py}"
 INPUT="${INPUT:-data/wmt25/test.parquet}"
 OUTPUT="${OUTPUT:-results/wmt25/example.json}"
+
+if [[ ! -f "$CONFIG" ]]; then
+  echo "ERROR: config $CONFIG not found." >&2
+  exit 1
+fi
 
 if [[ ! -f "$INPUT" ]]; then
   echo "ERROR: $INPUT not found. Run: python scripts/prepare_wmt25.py" >&2
@@ -46,7 +53,7 @@ else
 fi
 
 "${RUN[@]}" \
-  --config benchmarks/wmt25/configs/example.py \
+  --config "$CONFIG" \
   --input "$INPUT" \
   --output "$OUTPUT" \
   "$@"

@@ -52,16 +52,37 @@ fall through to **MBR-chrF** intra-group selection.
    These would need either human MQM/ESA annotation or reference-free
    evaluation only — out of scope for this benchmark.
 
+## Configurations
+
+Two configs ship side-by-side; both share TASER QE fitness, the
+gpt-5 / gpt-5-mini tier pair, MBR-chrF lite aggregation, the wmt25
+recombination prompt, population=16, loops=5. They differ only in how
+groups are formed and whether old candidates persist:
+
+| File | `selection` | `update` | `selection_temperature` | Purpose |
+|---|---|---|---|---|
+| `configs/example.py` (default) | `weighted` | `accumulate` | `0.5` | **Production.** Fitness-biased group composition (high-TASER candidates appear ~3× more often), best candidates retained across loops, population grows 16→80 over 5 loops. |
+| `configs/baseline.py` | `uniform` | `replace` | `1.0` | **Ablation baseline.** Random group composition, population reset each loop. Isolates whether the production config's fitness-weighting + history-retention actually wins. |
+
 ## Run
 
 ```bash
-bash benchmarks/wmt25/run.sh                  # full benchmark
-bash benchmarks/wmt25/run.sh --n-problems 5   # smoke test
+# Full benchmark, production config
+bash benchmarks/wmt25/run.sh
+
+# Smoke test (3 short news docs)
+INPUT=data/wmt25/smoke.parquet OUTPUT=results/wmt25/smoke.json \
+  bash benchmarks/wmt25/run.sh --n-problems 1
+
+# Baseline ablation (same data, uniform+replace)
+CONFIG=benchmarks/wmt25/configs/baseline.py \
+INPUT=data/wmt25/smoke.parquet OUTPUT=results/wmt25/base_smoke.json \
+  bash benchmarks/wmt25/run.sh --n-problems 1
 ```
 
-Results land in `results/wmt25/example.json`; per-loop metrics
-(token counts, model routing fractions, COMET / chrF) are appended to
-`artifacts/wmt25/example/metrics.json`.
+Production artifacts land in `artifacts/wmt25/production/`; baseline
+artifacts in `artifacts/wmt25/baseline/`. The directory split prevents
+the two configs from overwriting each other's checkpoints / metrics.
 
 ## What "qe" fitness does
 

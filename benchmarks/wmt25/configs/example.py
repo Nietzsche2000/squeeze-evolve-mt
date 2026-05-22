@@ -37,7 +37,7 @@ def _openai(model: str, *, max_tokens: int, temperature: float, top_p: float,
 
 
 config = RunConfig(
-    run_name="wmt25_gpt5_taser",
+    run_name="wmt25_gpt5_taser_weighted_accumulate",
     routing=RoutingConfig(
         k=4,
         population=16,
@@ -46,9 +46,16 @@ config = RunConfig(
         confidence_percentiles=[50.0],  # 2 models -> 1 threshold
         fitness="qe",                   # routes via the QE backend, not vLLM logprobs
         qe_scorer="taser-rf",           # registered in benchmarks/wmt25/register.py
-        selection="uniform",
-        selection_temperature=1.0,
-        update="replace",
+        # Fitness-weighted group composition + history retention.
+        # TASER scores live in [0, 1]; default temperature=1.0 makes the
+        # softmax nearly uniform, so we sharpen to 0.5 (high-TASER candidates
+        # appear ~3x more often than low-TASER in groups).
+        # `accumulate` keeps the best candidates from every loop in the
+        # selection pool — recombination can mix old high-fitness candidates
+        # with new ones rather than throwing them away each loop.
+        selection="weighted",
+        selection_temperature=0.5,
+        update="accumulate",
         lite_fraction=0.0,
         lite_method="mbr-chrf",         # registered in benchmarks/wmt25/register.py
         recombination="wmt25-aggregate",
@@ -74,6 +81,6 @@ config = RunConfig(
         max_concurrency=16,
         reasoning_effort="low",
     ),
-    checkpoint_dir="./artifacts/wmt25/example/checkpoints",
-    metrics_path="./artifacts/wmt25/example/metrics.json",
+    checkpoint_dir="./artifacts/wmt25/production/checkpoints",
+    metrics_path="./artifacts/wmt25/production/metrics.json",
 )

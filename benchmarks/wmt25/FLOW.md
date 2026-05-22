@@ -168,17 +168,24 @@ matches across loops. Under `update: accumulate`, the old candidates
 stay in the population and re-scoring is fully cached — typically
 50%+ hit rate by loop 3.
 
-### 2.2  SELECT — uniform K-subsets
+### 2.2  SELECT — fitness-weighted K-subsets
 
-**Code:** `algorithm/operators.py::select_uniform`
+**Code:** `algorithm/operators.py::select_weighted`
 
-For each doc, draw `groups=16` random K-subsets of size `k=4` from the
-current population. Each subset is one "group" that will be
-recombined.
+For each doc, draw `groups=16` K-subsets of size `k=4` from the
+current population, where the probability of a candidate being chosen
+is `softmax(taser_score / 0.5)`. At `selection_temperature=0.5`,
+high-TASER candidates appear in groups roughly 3× more often than
+low-TASER candidates (sample-without-replacement within a group, so the
+top of the population doesn't dominate any single group). Each subset
+is one "group" that will be recombined.
 
-(Weighted selection is also available but the default config uses
-uniform — the routing step already handles fitness-aware allocation,
-so the selection step itself can be unbiased.)
+> **Baseline ablation** (`configs/baseline.py`) instead uses
+> `select_uniform` with `selection_temperature=1.0`, which makes
+> selection essentially random regardless of fitness. Both configs
+> share everything else; running them side-by-side tests whether
+> fitness-weighted group composition actually improves COMET vs.
+> random groups at matched cost.
 
 ### 2.3  ROUTE — percentile thresholds
 
@@ -252,16 +259,39 @@ This is the free-form analogue of majority-vote (which is meaningless
 for translations): the candidate that is most chrF-similar to all the
 others wins. Pure `sacrebleu`, zero API cost.
 
-### 2.5  UPDATE — replace or accumulate
+### 2.5  UPDATE — accumulate (default) or replace
 
-**Code:** `algorithm/operators.py::update_replace` / `update_accumulate`
+**Code:** `algorithm/operators.py::update_accumulate` / `update_replace`
 
-Default is `replace`: the new candidates (one per group, so 16 per
-doc) become the next loop's population. Old candidates are dropped.
+The production config uses `accumulate`: new candidates are appended
+to the existing population rather than replacing it. The population
+grows across loops:
 
-Alternative `accumulate`: old candidates stay in the population
-alongside new ones (population grows: 16 → 32 → 48 → …). Trades
-larger population for higher cache hit rate on the QE scorer.
+| Loop | Population size |
+|---|---|
+| 0 | 16 (initial) |
+| 1 | 16 + 16 = 32 |
+| 2 | 32 + 16 = 48 |
+| 3 | 48 + 16 = 64 |
+| 4 | 64 + 16 = **80** |
+
+Combined with weighted selection (Stage 2.2), this means the best
+candidates from every loop stay in the selection pool and can be
+recombined again later. Without accumulate, a high-TASER candidate
+from loop 1 would be discarded before loop 2 — so the fitness signal
+we paid TASER to compute would not actually drive evolutionary
+exploitation.
+
+> **Baseline ablation** (`configs/baseline.py`) uses `update: replace`,
+> which keeps the population at a fixed size of 16 across all loops
+> (loop-N population = loop-N recombinations only). Running both
+> configs at matched seed isolates whether history retention is the
+> dominant effect or whether weighted selection alone is enough.
+
+Note: the QE cache benefit is small in either mode — both generate 16
+fresh recombinations per loop, so per-loop *new* TASER calls are 16
+either way. Accumulate's main value is selection-pool richness, not
+cost savings.
 
 ---
 
