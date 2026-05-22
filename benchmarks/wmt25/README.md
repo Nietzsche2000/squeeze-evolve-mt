@@ -6,6 +6,10 @@ QE signal (**TASER** over GPT-5) and uses fitness percentiles to send
 hard groups to **GPT-5** while consensus groups go to **GPT-5-mini** or
 fall through to **MBR-chrF** intra-group selection.
 
+> See [`FLOW.md`](FLOW.md) for a stage-by-stage walkthrough of how a
+> single WMT25 document moves through the loop (scoring → routing →
+> recombination → eval) with code-line references.
+
 ## Setup
 
 1. **Install the MT extra:**
