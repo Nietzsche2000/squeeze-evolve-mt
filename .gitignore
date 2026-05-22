@@ -44,3 +44,14 @@ server_logs/
 artifacts/
 demo/
 example_run/
+
+# downloaded datasets
+data/wmt25/raw/
+*.jsonl
+*.parquet
+results/
+
+# secrets
+.env
+.env.*
+!.env.example

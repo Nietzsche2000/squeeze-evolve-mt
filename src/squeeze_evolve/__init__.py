@@ -8,6 +8,7 @@ from .algorithm.operators import (  # noqa: F401
     evaluation,
     fitness,
     lite_agg,
+    qe_scorer,
     recombination,
     selection,
     update,

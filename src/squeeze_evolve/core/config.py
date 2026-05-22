@@ -33,6 +33,7 @@ class RoutingConfig(BaseModel):
     lite_method: str = "majority"
     recombination: str = "aggregate"
     evaluation: str = "none"
+    qe_scorer: str = "taser-rf"  # only used when fitness == "qe"
     task: str = "math"
     generation_batch_size: int = Field(32, ge=1)
     strip_think: bool = False
@@ -79,6 +80,7 @@ class RunConfig(BaseModel):
     routing: RoutingConfig
     models: list[ModelConfig]
     scoring_model: Optional[ModelConfig] = None
+    fitness_backend: Optional[ModelConfig] = None  # model that runs QE scoring when routing.fitness == "qe"
     judge_model: Optional[ModelConfig] = None
     retry: RetryConfig = RetryConfig()
     resume: bool = False
@@ -107,6 +109,16 @@ def validate_scoring_policy(cfg: RunConfig) -> None:
         return
 
     if cfg.routing.fitness == "diversity":
+        return
+
+    # QE-based fitness uses an external backend (e.g. TASER over GPT-5).
+    # It bypasses the vLLM-prompt-logprob scoring path entirely.
+    if cfg.routing.fitness == "qe":
+        if cfg.fitness_backend is None:
+            raise ValueError(
+                "routing.fitness == 'qe' requires a `fitness_backend` ModelConfig "
+                "(the model that runs the QE scorer, e.g. TASER)."
+            )
         return
 
     is_multi = cfg.model_count > 1

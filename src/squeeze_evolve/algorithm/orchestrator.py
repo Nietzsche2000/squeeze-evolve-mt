@@ -36,10 +36,12 @@ from .operators import (
     evaluation,
     fitness,
     lite_agg,
+    qe_scorer,
     recombination,
     selection,
     update,
 )
+from .qe_scoring import QECache, score_candidates as qe_score_candidates
 from .utils import (
     aggregate_eval_results,
     append_metrics,
@@ -89,6 +91,11 @@ class RoutingOrchestrator:
         # models[0] = cheapest, models[-1] = most expensive
         self.backends = [make_backend(m, cfg.retry) for m in cfg.models]
         self.scorer = make_backend(cfg.scoring_model, cfg.retry) if cfg.scoring_model else None
+        self.qe_backend = make_backend(cfg.fitness_backend, cfg.retry) if cfg.fitness_backend else None
+        self._qe_cache: Optional[QECache] = QECache() if cfg.routing.fitness == "qe" else None
+        self._qe_scorer_fn: Optional[Callable] = (
+            qe_scorer.get(cfg.routing.qe_scorer) if cfg.routing.fitness == "qe" else None
+        )
 
         n = len(self.backends)
         percs = cfg.routing.confidence_percentiles
@@ -114,8 +121,9 @@ class RoutingOrchestrator:
         self._include_images_in_recomb = cfg.routing.include_images_in_recombination
 
         # Scoring tokenizer — needed for chat template + token boundary computation.
-        # Skipped for multimodal benchmarks (no fitness-based routing).
-        if not self._is_multimodal and cfg.routing.fitness != "diversity":
+        # Skipped for: multimodal benchmarks, diversity fitness, and QE fitness
+        # (each of which bypasses the vLLM-prompt-logprob scoring path).
+        if not self._is_multimodal and cfg.routing.fitness not in ("diversity", "qe"):
             scoring_cfg = cfg.scoring_model if cfg.scoring_model else cfg.models[-1]
             tok_name = scoring_cfg.tokenizer or scoring_cfg.name
             try:
@@ -212,6 +220,20 @@ class RoutingOrchestrator:
                 for c_idx in range(len(problem.candidates)):
                     confs[(p_idx, c_idx)] = 0.0
             return confs, 0
+
+        # QE fitness: dispatch to the external QE backend (e.g. TASER/GPT-5).
+        if self.cfg.routing.fitness == "qe":
+            assert self.qe_backend is not None and self._qe_scorer_fn is not None and self._qe_cache is not None
+            scores = await qe_score_candidates(
+                self.qe_backend, self._qe_scorer_fn, problems, self._qe_cache,
+                **self._operator_ctx,
+            )
+            logger.info(
+                "QE scoring: %d entries, cache hit-rate %.2f%% (hits=%d, misses=%d)",
+                self._qe_cache.size, 100.0 * self._qe_cache.hit_rate,
+                self._qe_cache.hits, self._qe_cache.misses,
+            )
+            return scores, 0
 
         confs = {}
         full_texts, starts, lookup = [], [], []

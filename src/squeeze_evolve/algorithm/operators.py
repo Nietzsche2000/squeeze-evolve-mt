@@ -29,6 +29,7 @@ update: Registry[Callable] = Registry("update")
 recombination: Registry[Callable] = Registry("recombination")
 evaluation: Registry[Callable] = Registry("evaluation")
 configs: Registry[Callable] = Registry("configs")
+qe_scorer: Registry[Callable] = Registry("qe_scorer")
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +46,17 @@ def group_confidence(scores: Sequence[float]) -> float:
 def group_diversity(answers: Sequence[str]) -> float:
     """D(g) = |{answer(tau) : tau in g}|.  Unique final answers."""
     return float(len(set(answers)))
+
+
+@fitness.register("qe")
+def group_qe(scores: Sequence[float]) -> float:
+    """Mean of per-candidate QE scores in a group.
+
+    Identical aggregator to ``confidence``; named separately so the orchestrator
+    can dispatch on ``routing.fitness == "qe"`` to use an external QE backend
+    (instead of vLLM prompt logprobs) for per-candidate scoring.
+    """
+    return float(np.mean(scores)) if len(scores) else 0.0
 
 
 # ---------------------------------------------------------------------------
