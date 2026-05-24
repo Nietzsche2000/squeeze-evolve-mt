@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, TypeVar
 from urllib.request import Request, urlopen
 
+import httpx
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from .config import ModelConfig, RetryConfig
@@ -138,10 +139,29 @@ class OpenAIBackend:
         self.cfg = cfg
         self.supports_prompt_logprobs: bool = cfg.prompt_logprobs > 0
         self.supports_cross_model_confidence: bool = cfg.vllm_extensions
+        # Structured per-phase timeouts so half-dead TCP sockets fail in finite
+        # time. A single `timeout=N` on AsyncOpenAI is a TOTAL request timeout
+        # which does not always fire when a connection is in a stuck/half-closed
+        # state (common after laptop sleep, network blips, or proxy issues).
+        # httpx.Timeout splits the deadline across connect/read/write/pool —
+        # `read` is the per-chunk deadline while waiting for response bytes,
+        # which is what catches the silent-hang failure mode.
+        # The configured `retry_cfg.request_timeout_seconds` becomes the read
+        # deadline (defaults to 120s; configs may raise to 600s for long-form).
+        # `read` is the per-chunk deadline. gpt-5-mini with extended reasoning
+        # + large max_tokens can legitimately take 5-8 min for a single call,
+        # so we use max(configured, 600s) to avoid spurious timeouts. The
+        # retry policy still wraps this with up to 5 attempts.
+        timeout = httpx.Timeout(
+            connect=10.0,
+            read=max(retry_cfg.request_timeout_seconds, 600.0),
+            write=30.0,
+            pool=30.0,
+        )
         self.client = AsyncOpenAI(
             base_url=cfg.base_url,
             api_key=cfg.api_key,
-            timeout=retry_cfg.request_timeout_seconds,
+            timeout=timeout,
         )
         self.retry_policy = RetryPolicy(
             max_retries=retry_cfg.max_retries,
@@ -283,13 +303,61 @@ class OpenAIBackend:
             raise
 
     async def generate(self, prompts: List[Prompt]) -> List[GenerationResponse]:
-        return list(await asyncio.gather(*(self._one(p) for p in prompts)))
+        """Fan out prompts under the semaphore; individual failures don't crash the loop.
+
+        Default `asyncio.gather(...)` raises (and cancels every other task)
+        the moment any single coroutine raises. In a long evolutionary run
+        with thousands of calls per loop, one stuck call exhausting its
+        retry budget would tear down the entire run — losing all the work
+        done in that loop and forcing a restart from scratch.
+
+        Using ``return_exceptions=True`` keeps the other in-flight calls
+        running to completion; we then substitute a zero-token empty
+        response for any prompt whose retries were ultimately exhausted.
+        Downstream:
+          * Empty translations in recombination become candidates with
+            empty text; GEMBA fitness short-circuits them to 0.0, which
+            naturally pushes them out of weighted selection.
+          * Failed calls are logged with their prompt index so we can
+            audit them post-run.
+        """
+        results = await asyncio.gather(
+            *(self._one(p) for p in prompts), return_exceptions=True,
+        )
+        out: List[GenerationResponse] = []
+        n_failed = 0
+        for i, r in enumerate(results):
+            if isinstance(r, BaseException):
+                n_failed += 1
+                logger.warning("generate: prompt %d failed after retries: %s", i, r)
+                out.append(GenerationResponse(text="", prompt_tokens=0, completion_tokens=0))
+            else:
+                out.append(r)
+        if n_failed:
+            logger.warning(
+                "generate: %d/%d calls returned empty after exhausting retries",
+                n_failed, len(prompts),
+            )
+        return out
 
     async def generate_batched(self, prompts: List[Prompt], batch_size: int = 32) -> List[GenerationResponse]:
-        results: List[GenerationResponse] = []
-        for i in range(0, len(prompts), batch_size):
-            results.extend(await self.generate(prompts[i : i + batch_size]))
-        return results
+        """Run all prompts through `generate` at once; the backend semaphore
+        (max_concurrency) bounds in-flight work.
+
+        The previous implementation chunked prompts into sequential batches of
+        `batch_size`, awaiting each batch's asyncio.gather before starting the
+        next. That serialised slowness: if one of the 8 calls in a batch hung
+        on a half-dead socket, the other 7 had to wait for it before the next
+        batch could begin — and the whole pipeline stalled.
+
+        With the semaphore-only approach (same pattern as
+        `qe_scoring.score_candidates`), a single stuck call holds one slot for
+        up to `read` seconds before timing out, while the other 15 slots keep
+        flowing. The `batch_size` parameter is kept for API compatibility but
+        is no longer used.
+        """
+        del batch_size  # noqa: F841 — intentional, kept for caller compatibility
+        return await self.generate(prompts)
 
     async def count_tokens(self, texts: List[str]) -> List[int]:
         if not self.cfg.vllm_extensions:

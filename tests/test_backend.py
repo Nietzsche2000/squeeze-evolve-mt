@@ -39,14 +39,52 @@ def test_run_with_retry_eventually_succeeds() -> None:
     assert attempts["n"] == 3
 
 
-def test_generate_batched_splits_prompts() -> None:
-    """generate_batched should call generate in chunks of batch_size."""
+def test_generate_returns_empty_response_on_individual_failure() -> None:
+    """One failed prompt must NOT cancel the whole batch.
+
+    Default asyncio.gather propagates the first exception and cancels every
+    other in-flight task. In a long evolutionary run that means one stuck
+    OpenAI call (e.g. API timeout exhausted after retries) tears down the
+    entire run, losing hours of work. With return_exceptions=True + graceful
+    fallback, the failed prompt gets an empty GenerationResponse and the
+    other prompts complete normally.
+    """
+    cfg = ModelConfig(name="test", base_url="http://localhost:8000/v1")
+    retry = RetryConfig(max_retries=1)
+    backend = OpenAIBackend(cfg, retry)
+
+    async def flaky_one(prompt):
+        # Second prompt always fails after retries; the rest succeed.
+        if prompt == "fail-me":
+            raise TimeoutError("simulated stuck call")
+        return GenerationResponse(text=f"ok:{prompt}", prompt_tokens=1, completion_tokens=2)
+
+    backend._one = flaky_one  # type: ignore[assignment]
+
+    results = asyncio.run(backend.generate(["a", "fail-me", "c"]))
+
+    assert len(results) == 3
+    assert results[0].text == "ok:a"
+    # The failure is converted to an empty response with zero tokens
+    assert results[1].text == ""
+    assert results[1].prompt_tokens == 0
+    assert results[1].completion_tokens == 0
+    assert results[2].text == "ok:c"
+
+
+def test_generate_batched_forwards_all_prompts() -> None:
+    """generate_batched runs all prompts through `generate` in one call.
+
+    Sequential chunking was removed because it serialised batch latency
+    (one stuck call blocked the next batch). Concurrency is now bounded
+    only by the backend's max_concurrency semaphore, matching the
+    semaphore-only pattern in qe_scoring.score_candidates.
+    """
     cfg = ModelConfig(name="test", base_url="http://localhost:8000/v1")
     retry = RetryConfig(max_retries=1)
     backend = OpenAIBackend(cfg, retry)
 
     call_sizes: list[int] = []
-    original_generate = backend.generate
 
     async def mock_generate(prompts):
         call_sizes.append(len(prompts))
@@ -56,7 +94,8 @@ def test_generate_batched_splits_prompts() -> None:
 
     results = asyncio.run(backend.generate_batched(["p"] * 7, batch_size=3))
     assert len(results) == 7
-    assert call_sizes == [3, 3, 1]
+    # No chunking: single forwarded call with all 7 prompts (batch_size ignored).
+    assert call_sizes == [7]
 
 
 def test_generate_omits_reasoning_effort_when_unset() -> None:

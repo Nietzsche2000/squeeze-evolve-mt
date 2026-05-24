@@ -432,6 +432,12 @@ class RoutingOrchestrator:
                     eval_ctx["question"] = p.question
                 if p.options is not None:
                     eval_ctx["options"] = p.options
+                # Thread per-candidate fitness scores (computed during the
+                # scoring phase) so evaluators can report fitness-derived
+                # metrics (e.g. mean/best GEMBA) without re-invoking the QE
+                # backend.
+                if p.routing_details and "candidate_confidences" in p.routing_details:
+                    eval_ctx["candidate_confidences"] = p.routing_details["candidate_confidences"]
                 results.append(self._eval_fn(p.candidates, p.gt, **eval_ctx))
             except Exception:
                 logger.warning("Eval failed for problem %d, skipping", i, exc_info=True)
@@ -455,7 +461,9 @@ class RoutingOrchestrator:
 
         state = [ProblemState(**p) for p in problems]
         if self.cfg.resume:
-            last = load_latest_checkpoint(self._checkpoint_storage, self.cfg.run_name)
+            # Resume by run_id (UUID-suffixed) so we never accidentally
+            # load a different run's checkpoint with the same config name.
+            last = load_latest_checkpoint(self._checkpoint_storage, self.run_id)
             if last and "problems" in last:
                 state = [ProblemState(**p) for p in last["problems"]]
 
@@ -477,7 +485,9 @@ class RoutingOrchestrator:
             metrics.eval = self._evaluate(state)
             all_metrics.append(metrics)
             flat = metrics.to_flat_dict()
-            save_checkpoint(self._checkpoint_storage, self.cfg.run_name, t, {"problems": [s.__dict__ for s in state], "metrics": flat})
+            # Key checkpoints by run_id (UUID) instead of run_name so concurrent
+            # or sequential runs with the same config don't clobber each other.
+            save_checkpoint(self._checkpoint_storage, self.run_id, t, {"problems": [s.__dict__ for s in state], "metrics": flat})
             append_metrics(self._metrics_storage, self._metrics_key, {"run_id": self.run_id, **flat})
             if on_loop_complete:
                 on_loop_complete(metrics)

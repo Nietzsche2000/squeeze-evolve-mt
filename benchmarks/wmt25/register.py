@@ -244,6 +244,25 @@ def mbr_chrf(group: list[str], **kwargs: Any) -> str:
 
 _comet_model: Any = None
 
+# Module-level COMET score cache.
+# Under `update: accumulate`, the same (source, candidate, reference) triple
+# is re-evaluated every loop as the population grows. With pop=8 + loops=5
+# that's 5x redundant work on identical inputs — ~67% of total COMET wall time.
+# This cache makes only the NEW candidates incur a COMET predict call.
+# Key: sha1(source ∥ \x00 ∥ candidate ∥ \x00 ∥ reference). Value: float score.
+_COMET_CACHE: dict[str, float] = {}
+
+
+def _comet_cache_key(source: str, candidate: str, reference: str) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    h.update(source.encode("utf-8", errors="replace"))
+    h.update(b"\x00")
+    h.update(candidate.encode("utf-8", errors="replace"))
+    h.update(b"\x00")
+    h.update(reference.encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
 
 def _load_comet() -> Any:
     """Lazily load Unbabel/wmt22-comet-da. Returns None on import failure."""
@@ -264,18 +283,53 @@ def _load_comet() -> Any:
 
 
 def _comet_scores(source: str, candidates: list[str], reference: str) -> list[float]:
-    model = _load_comet()
-    if model is None or not source:
+    if not source:
         return [0.0] * len(candidates)
-    data = [{"src": source, "mt": c or "", "ref": reference} for c in candidates]
+
+    # First pass: pull cache hits, queue misses
+    n = len(candidates)
+    results: list[float] = [0.0] * n
+    miss_idx: list[int] = []
+    miss_cands: list[str] = []
+    for i, c in enumerate(candidates):
+        cand_text = c or ""
+        key = _comet_cache_key(source, cand_text, reference)
+        cached = _COMET_CACHE.get(key)
+        if cached is not None:
+            results[i] = cached
+        else:
+            miss_idx.append(i)
+            miss_cands.append(cand_text)
+
+    if not miss_cands:
+        return results  # everything cached — no COMET call this loop
+
+    model = _load_comet()
+    if model is None:
+        for i in miss_idx:
+            results[i] = 0.0
+        return results
+
+    data = [{"src": source, "mt": c, "ref": reference} for c in miss_cands]
     try:
         # num_workers must be >0 — unbabel-comet 2.2.7 sets multiprocessing_context
         # unconditionally which torch's DataLoader rejects when num_workers=0.
         out = model.predict(data, batch_size=8, gpus=0, num_workers=2, progress_bar=False)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("COMET prediction failed: %s", exc)
-        return [0.0] * len(candidates)
-    return [float(s) for s in out["scores"]]
+        logger.warning("COMET prediction failed for %d candidates: %s", len(miss_cands), exc)
+        # Failed scores are NOT cached — next loop retries.
+        for i in miss_idx:
+            results[i] = 0.0
+        return results
+
+    # Slot the fresh scores back into the results list and cache them.
+    fresh_scores = [float(s) for s in out["scores"]]
+    for i, orig_idx in enumerate(miss_idx):
+        score = fresh_scores[i]
+        results[orig_idx] = score
+        cand_text = miss_cands[i]
+        _COMET_CACHE[_comet_cache_key(source, cand_text, reference)] = score
+    return results
 
 
 def _length_ratio(candidate: str, reference: str) -> float:
@@ -287,18 +341,22 @@ def _length_ratio(candidate: str, reference: str) -> float:
 
 @evaluation.register("wmt25-multimetric")
 def wmt25_multimetric(candidates: list[str], gt: Any, **kwargs: Any) -> dict[str, Any]:
-    """Reference-based oracle evaluation over a candidate population.
+    """Per-population evaluation: chrF + length-ratio + GEMBA.
 
-    Returns COMET-22 (primary), chrF, length-ratio, and best-of-N COMET.
-    All numeric keys are auto-aggregated across problems by the
-    orchestrator's ``aggregate_eval_results``.
+    Skips COMET entirely — COMET inference is CPU-heavy and dominated
+    eval wall time without adding signal for the deadline-bound study.
+    The two tracked metrics are:
+
+      * **chrF** — reference-based character-n-gram F-score (sacrebleu).
+        Mean and best-of-population.
+      * **GEMBA** — reference-free QE scores already computed by the
+        orchestrator's QE-scoring phase. Sourced from
+        ``kwargs["candidate_confidences"]`` if the orchestrator threads
+        it through, otherwise 0.0.
+
+    plus a length-ratio sanity check.
     """
     reference = str(gt or "")
-    options = kwargs.get("options") or {}
-    if isinstance(options, dict):
-        source = str(options.get("source_raw", "")) if options.get("source_raw") else ""
-    else:
-        source = ""
 
     # chrF — fast, no model load
     try:
@@ -313,17 +371,30 @@ def wmt25_multimetric(candidates: list[str], gt: Any, **kwargs: Any) -> dict[str
     # Length ratio — sanity check for under/over-translation
     lr_per = [_length_ratio(c, reference) for c in candidates]
 
-    # COMET-22 — primary quality metric
-    comet_per = _comet_scores(source, candidates, reference)
+    # GEMBA — pulled from the orchestrator's candidate_confidences if available.
+    # The orchestrator may or may not pass this through; if absent, return 0.
+    #
+    # Important: under `update: accumulate`, the eval phase runs AFTER
+    # recombination. The candidates added by this loop's recombination are
+    # NOT in candidate_confidences yet (they'll be scored next loop). If we
+    # padded those positions with 0, the mean would be artificially deflated
+    # (e.g. loop 1 mean drops from ~0.85 to ~0.42 because half the pop is
+    # un-scored). Aggregate only over the candidates that actually have
+    # scores; this gives the true "fitness of the scored population" signal.
+    confs = kwargs.get("candidate_confidences") or {}
+    if isinstance(confs, dict) and confs:
+        gemba_per = [float(v) for v in confs.values()]
+    else:
+        gemba_per = [0.0] * len(candidates)
 
-    n = max(1, len(candidates))
     return {
-        "pred_accuracies": comet_per,
-        "mean_acc": float(np.mean(comet_per)) if comet_per else 0.0,
-        "comet22": float(np.mean(comet_per)) if comet_per else 0.0,
-        "best_comet22": float(np.max(comet_per)) if comet_per else 0.0,
+        # mean_acc is the headline number the orchestrator plots; use chrF since
+        # it's the only reference-based metric we still compute.
+        "mean_acc": float(np.mean(chrf_per)) if chrf_per else 0.0,
         "chrf": float(np.mean(chrf_per)) if chrf_per else 0.0,
         "best_chrf": float(np.max(chrf_per)) if chrf_per else 0.0,
+        "gemba": float(np.mean(gemba_per)) if gemba_per else 0.0,
+        "best_gemba": float(np.max(gemba_per)) if gemba_per else 0.0,
         "length_ratio": float(np.mean(lr_per)) if lr_per else 0.0,
-        "majority_vote": 0.0,  # not meaningful for free-form text; kept for schema parity
+        "pred_accuracies": chrf_per,
     }

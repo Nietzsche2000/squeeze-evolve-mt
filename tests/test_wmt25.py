@@ -327,25 +327,48 @@ def test_wmt25_multimetric_returns_expected_keys() -> None:
         candidates=["hallo welt", "hallo, welt"],
         gt="hallo welt",
         options={"source_raw": "hello world", "src_lang": "en", "tgt_lang": "de"},
+        candidate_confidences={0: 0.8, 1: 0.7},
     )
-    # Required schema keys
-    for k in ("pred_accuracies", "mean_acc", "comet22", "best_comet22",
-              "chrf", "best_chrf", "length_ratio"):
+    # New schema (COMET dropped): chrF + GEMBA + length_ratio + housekeeping keys
+    for k in ("pred_accuracies", "mean_acc", "chrf", "best_chrf",
+              "gemba", "best_gemba", "length_ratio"):
         assert k in result, f"missing key {k}"
+    # COMET keys must NOT be present anymore
+    assert "comet22" not in result
+    assert "best_comet22" not in result
     assert len(result["pred_accuracies"]) == 2
     assert isinstance(result["mean_acc"], float)
     assert 0.0 <= result["length_ratio"] <= 5.0
+    # GEMBA passthrough — mean of [0.8, 0.7]
+    assert result["gemba"] == pytest.approx(0.75)
+    assert result["best_gemba"] == pytest.approx(0.8)
 
 
-def test_wmt25_multimetric_no_source_skips_comet() -> None:
+def test_wmt25_multimetric_no_confidences_zeros_gemba() -> None:
+    """When the orchestrator doesn't thread candidate_confidences (e.g. loop 0
+    eval before any scoring has happened), GEMBA stats default to 0."""
     fn = evaluation.get("wmt25-multimetric")
     result = fn(
         candidates=["hallo welt"],
         gt="hallo welt",
-        options={},  # no source_raw -> COMET branch returns zeros
+        options={"source_raw": "hello world"},
     )
-    assert result["comet22"] == 0.0
-    assert result["best_comet22"] == 0.0
+    assert result["gemba"] == 0.0
+    assert result["best_gemba"] == 0.0
+
+
+def test_wmt25_multimetric_minimal_options_still_works() -> None:
+    """Evaluator must run with no source_raw or extra options (chrF is reference-based,
+    GEMBA falls back to 0 — both work fine without source)."""
+    fn = evaluation.get("wmt25-multimetric")
+    result = fn(
+        candidates=["hallo welt"],
+        gt="hallo welt",
+        options={},
+    )
+    # chrF should still be computed (close to 1.0 on identical strings)
+    assert result["chrf"] > 0.9
+    assert result["gemba"] == 0.0  # no confidences passed → defaults to 0
 
 
 # ---------------------------------------------------------------------------
