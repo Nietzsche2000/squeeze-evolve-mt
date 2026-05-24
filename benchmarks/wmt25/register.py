@@ -119,12 +119,15 @@ def _extract_taser_score(text: str) -> float:
 
 
 @qe_scorer.register("taser-rf")
-async def taser_rf(backend: Any, source: str, candidate: str, **kwargs: Any) -> float:
+async def taser_rf(backend: Any, source: str, candidate: str, **kwargs: Any) -> float | None:
     """Reference-free TASER over the configured fitness_backend.
 
-    Returns a normalized quality score in [0, 1]. On any error (timeout,
-    parse failure, etc.), returns 0.0 — the orchestrator treats this as
-    "low confidence" and routes the group to a stronger model.
+    Returns:
+      * A normalized quality score in [0, 1] on success.
+      * 0.0 for an empty / whitespace candidate (semantically "lowest fitness",
+        safe to cache).
+      * None on transient failure (API error, empty response) — signals to the
+        cache layer NOT to memoize, so the next encounter retries.
     """
     if not candidate.strip():
         return 0.0
@@ -132,10 +135,65 @@ async def taser_rf(backend: Any, source: str, candidate: str, **kwargs: Any) -> 
     try:
         responses = await backend.generate([prompt])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("taser-rf scoring failed: %s", exc)
-        return 0.0
+        logger.warning("taser-rf scoring failed (will retry on next encounter): %s", exc)
+        return None
     if not responses:
+        return None
+    return _extract_taser_score(responses[0].text)
+
+
+# ---------------------------------------------------------------------------
+# GEMBA-DA (reference-free) — Kocmi & Federmann, arXiv 2302.14520
+# ---------------------------------------------------------------------------
+
+# GEMBA-DA reference-free uses a minimal direct-assessment prompt. The original
+# paper used GPT-4 with greedy decoding; we use the configured fitness_backend.
+# Optional src_lang_name / tgt_lang_name come from row options if available.
+_GEMBA_DA_RF_PROMPT = """Score the following translation \
+from {src_lang} to {tgt_lang} on a continuous scale from 0 to 100, where \
+a score of zero means "no meaning preserved" and score of one hundred means \
+"perfect meaning and grammar".
+
+{src_lang} source: "{source}"
+{tgt_lang} translation: "{candidate}"
+
+Score (0-100): """
+
+
+@qe_scorer.register("gemba-da")
+async def gemba_da(backend: Any, source: str, candidate: str, **kwargs: Any) -> float | None:
+    """Reference-free GEMBA-DA direct-assessment QE.
+
+    Lightweight LLM-as-judge: prompt the fitness_backend with the source +
+    candidate, ask for a 0-100 quality score, parse the final integer.
+    Cheaper than TASER (no chain-of-thought instruction; shorter responses).
+
+    Returns:
+      * A normalized quality score in [0, 1] on success.
+      * 0.0 for an empty / whitespace candidate (safe to cache).
+      * None on transient failure (API error, empty response) — signals to
+        the cache layer NOT to memoize, so the next encounter retries.
+
+    Reads optional ``src_lang_name`` / ``tgt_lang_name`` from kwargs to label
+    the source / target language for the model. Falls back to "the source
+    language" / "the target language" if not present.
+    """
+    if not candidate.strip():
         return 0.0
+    src_lang = str(kwargs.get("src_lang_name") or "the source language")
+    tgt_lang = str(kwargs.get("tgt_lang_name") or "the target language")
+    prompt = _GEMBA_DA_RF_PROMPT.format(
+        src_lang=src_lang, tgt_lang=tgt_lang,
+        source=source, candidate=candidate,
+    )
+    try:
+        responses = await backend.generate([prompt])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gemba-da scoring failed (will retry on next encounter): %s", exc)
+        return None
+    if not responses:
+        return None
+    # Same parser as TASER: 0-100 integer, normalized to [0, 1].
     return _extract_taser_score(responses[0].text)
 
 
@@ -211,7 +269,9 @@ def _comet_scores(source: str, candidates: list[str], reference: str) -> list[fl
         return [0.0] * len(candidates)
     data = [{"src": source, "mt": c or "", "ref": reference} for c in candidates]
     try:
-        out = model.predict(data, batch_size=8, gpus=0, progress_bar=False)
+        # num_workers must be >0 — unbabel-comet 2.2.7 sets multiprocessing_context
+        # unconditionally which torch's DataLoader rejects when num_workers=0.
+        out = model.predict(data, batch_size=8, gpus=0, num_workers=2, progress_bar=False)
     except Exception as exc:  # noqa: BLE001
         logger.warning("COMET prediction failed: %s", exc)
         return [0.0] * len(candidates)

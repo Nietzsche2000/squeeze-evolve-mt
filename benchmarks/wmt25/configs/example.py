@@ -40,12 +40,12 @@ config = RunConfig(
     run_name="wmt25_gpt5_taser_weighted_accumulate",
     routing=RoutingConfig(
         k=4,
-        population=16,
-        groups=16,
+        population=8,
+        groups=8,
         loops=5,
         confidence_percentiles=[50.0],  # 2 models -> 1 threshold
         fitness="qe",                   # routes via the QE backend, not vLLM logprobs
-        qe_scorer="taser-rf",           # registered in benchmarks/wmt25/register.py
+        qe_scorer="gemba-da",           # GEMBA-DA reference-free (Kocmi & Federmann 2023)
         # Fitness-weighted group composition + history retention.
         # TASER scores live in [0, 1]; default temperature=1.0 makes the
         # softmax nearly uniform, so we sharpen to 0.5 (high-TASER candidates
@@ -66,17 +66,19 @@ config = RunConfig(
         seed=1234,
     ),
     models=[
-        # model_0 — cheap tier, handles consensus / easy groups in loops > 0
-        _openai("gpt-5-mini", max_tokens=4096, temperature=0.7, top_p=0.9, max_concurrency=16),
-        # model_1 — expensive tier, runs loop 0 + hardest groups in loops > 0
-        _openai("gpt-5", max_tokens=4096, temperature=0.7, top_p=0.9, max_concurrency=8),
+        # All-mini setup: cheap-only generation, no cost-routing (both tiers identical).
+        # max_tokens=16384 leaves room for reasoning tokens + full translation
+        # (reference docs can be ~10K target tokens for literary).
+        # GPT-5 family reasoning models require temperature=1, top_p=1 (default).
+        _openai("gpt-5-mini", max_tokens=16384, temperature=1.0, top_p=1.0, max_concurrency=16),
+        _openai("gpt-5-mini", max_tokens=16384, temperature=1.0, top_p=1.0, max_concurrency=16),
     ],
     fitness_backend=_openai(
-        # TASER scoring model — strongest LRM, deterministic, with low reasoning effort.
-        # Raise to "high" for ablations against TASER-high in the paper.
-        "gpt-5",
-        max_tokens=1024,
-        temperature=0.0,
+        # TASER on gpt-5-mini with low reasoning effort — keeps fitness signal
+        # cheap. Upgrade to "gpt-5" if TASER quality is the bottleneck.
+        "gpt-5-mini",
+        max_tokens=4096,
+        temperature=1.0,
         top_p=1.0,
         max_concurrency=16,
         reasoning_effort="low",

@@ -203,10 +203,16 @@ async def test_taser_rf_empty_candidate_short_circuits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_taser_rf_backend_error_returns_zero() -> None:
+async def test_taser_rf_backend_error_returns_none() -> None:
+    """On transient backend failure, scorer returns None (not 0.0).
+
+    The None signals to score_candidates that this score should NOT be
+    cached, so the next encounter of the same (source, candidate) will
+    retry. Caching 0.0 would poison the candidate's score for the run.
+    """
     scorer = qe_scorer.get("taser-rf")
     score = await scorer(_ErrorBackend(), "hello", "hallo")
-    assert score == 0.0
+    assert score is None
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +270,51 @@ async def test_score_candidates_uses_cache_across_calls() -> None:
     assert scores2 == scores1
     assert call_count == 2, "cache should have prevented additional scorer calls"
     assert cache.hits >= 2
+
+
+@pytest.mark.asyncio
+async def test_score_candidates_does_not_cache_none_failures() -> None:
+    """Scorer-failure (returns None) must NOT be cached.
+
+    Otherwise a transient API blip on the first scoring of a candidate
+    would poison its score for the entire run.
+    """
+
+    @dataclass
+    class _Prob:
+        orig_prompt: str
+        candidates: list[str]
+
+    call_count = 0
+    fail_first_n = 1  # first scorer call returns None, subsequent succeed
+
+    async def flaky_scorer(backend, source, candidate, **kw):
+        nonlocal call_count
+        call_count += 1
+        if call_count <= fail_first_n:
+            return None     # simulate transient API failure
+        return 0.42         # success on retry
+
+    cache = QECache()
+    problems = [_Prob(orig_prompt="src1", candidates=["c1"])]
+
+    # First scoring: fails → returns 0.0 fallback, does NOT cache
+    scores1 = await score_candidates(backend=None, scorer_fn=flaky_scorer,
+                                     problems=problems, cache=cache)
+    assert scores1[(0, 0)] == 0.0
+    assert cache.size == 0, "failed score must not enter the cache"
+
+    # Second scoring: succeeds → returns real score, caches it
+    scores2 = await score_candidates(backend=None, scorer_fn=flaky_scorer,
+                                     problems=problems, cache=cache)
+    assert scores2[(0, 0)] == pytest.approx(0.42)
+    assert cache.size == 1, "successful retry should now be cached"
+
+    # Third scoring: cache hit
+    scores3 = await score_candidates(backend=None, scorer_fn=flaky_scorer,
+                                     problems=problems, cache=cache)
+    assert scores3[(0, 0)] == pytest.approx(0.42)
+    assert call_count == 2, "third call should have hit cache, not the scorer"
 
 
 # ---------------------------------------------------------------------------

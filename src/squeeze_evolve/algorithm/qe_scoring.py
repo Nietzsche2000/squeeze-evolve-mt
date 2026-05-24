@@ -102,15 +102,22 @@ async def score_candidates(
         return scores
 
     async def _one(key: tuple[int, int], source: str, candidate: str) -> tuple[tuple[int, int], float]:
-        async def _call() -> float:
+        async def _call() -> Optional[float]:
             return await scorer_fn(backend, source, candidate, **scorer_kwargs)
         if semaphore is not None:
             async with semaphore:
                 score = await _call()
         else:
             score = await _call()
-        await cache.put(source, candidate, score)
-        return key, score
+        # Only cache real scores. A None return signals scorer failure
+        # (transient API error, parse failure, etc.) — caching it would
+        # poison the candidate's score for the rest of the run, so the
+        # next time it's seen we'll retry. Orchestrator-facing fallback
+        # for failure is 0.0 (low fitness → routed to the stronger model).
+        if score is not None:
+            await cache.put(source, candidate, score)
+            return key, score
+        return key, 0.0
 
     results = await asyncio.gather(*(_one(k, s, c) for k, s, c in pending))
     for key, score in results:

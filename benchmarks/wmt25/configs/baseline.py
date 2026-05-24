@@ -55,7 +55,7 @@ config = RunConfig(
         loops=5,
         confidence_percentiles=[50.0],
         fitness="qe",
-        qe_scorer="taser-rf",
+        qe_scorer="gemba-da",
         # --- ablation knobs (these are the ONLY differences vs example.py) ---
         selection="uniform",            # vs "weighted"
         update="replace",               # vs "accumulate"
@@ -71,12 +71,13 @@ config = RunConfig(
         seed=1234,
     ),
     models=[
-        _openai("gpt-5-mini", max_tokens=4096, temperature=0.7, top_p=0.9, max_concurrency=16),
-        _openai("gpt-5",      max_tokens=4096, temperature=0.7, top_p=0.9, max_concurrency=8),
+        # All-mini setup matching example.py — both tiers gpt-5-mini.
+        _openai("gpt-5-mini", max_tokens=16384, temperature=1.0, top_p=1.0, max_concurrency=16),
+        _openai("gpt-5-mini", max_tokens=16384, temperature=1.0, top_p=1.0, max_concurrency=16),
     ],
     fitness_backend=_openai(
-        "gpt-5",
-        max_tokens=1024, temperature=0.0, top_p=1.0,
+        "gpt-5-mini",
+        max_tokens=4096, temperature=1.0, top_p=1.0,
         max_concurrency=16, reasoning_effort="low",
     ),
     checkpoint_dir="./artifacts/wmt25/baseline/checkpoints",

@@ -25,14 +25,25 @@ import os
 from dataclasses import asdict, is_dataclass
 from typing import Any, Optional, Protocol
 
+import numpy as np
+
 
 def _json_default(obj: Any) -> Any:
-    """JSON serializer for dataclass objects (e.g. MultimodalPrompt).
+    """JSON serializer for dataclass objects, numpy scalars, and ndarrays.
 
     Re-used by :mod:`squeeze_evolve.api.cli` for JSON output.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         return asdict(obj)
+    # numpy scalar types (int64, float64, bool_, etc.) — common in metrics dicts
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
